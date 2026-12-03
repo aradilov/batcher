@@ -2,7 +2,11 @@ package batcher
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -654,5 +658,294 @@ func BenchmarkBytesBatcherPushParallel(b *testing.B) {
 		for pb.Next() {
 			bb.Push(func(dst []byte, _ int) []byte { return append(dst, row...) })
 		}
+	})
+}
+
+// waitFlushWaiting waits until a FlushContext is waiting for a batch in
+// BatchFunc.
+func waitFlushWaiting(t *testing.T, bb *BytesBatcher) {
+	t.Helper()
+	for i := 0; ; i++ {
+		bb.lock.Lock()
+		waiting := bb.pendingDone != nil
+		bb.lock.Unlock()
+		if waiting {
+			return
+		}
+		if i > 1000 {
+			t.Fatal("FlushContext never waited")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestBytesBatcherFlushContext covers waiting for the batch in BatchFunc,
+// which the old Flush did not do when nothing new was pending.
+func TestBytesBatcherFlushContext(t *testing.T) {
+	// newBlocked returns a batcher whose batch "xx" is in BatchFunc until
+	// release is closed, with rest pushed after it.
+	newBlocked := func(rest string) (*BytesBatcher, func(), func() []string) {
+		ch := make(chan struct{})
+		var once sync.Once
+		release := func() { once.Do(func() { close(ch) }) }
+		var (
+			mu  sync.Mutex
+			got []string
+		)
+		bb := &BytesBatcher{
+			BatchFunc: func(b []byte, items int) {
+				if string(b) == "xx" {
+					<-ch
+				}
+				mu.Lock()
+				got = append(got, string(b))
+				mu.Unlock()
+			},
+			MaxBatchSize: 2,
+			MaxDelay:     time.Hour,
+		}
+		for _, s := range "xx" + rest {
+			bb.Push(func(b []byte, _ int) []byte { return append(b, byte(s)) })
+		}
+		return bb, release, func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]string(nil), got...)
+		}
+	}
+
+	for _, rest := range []string{"", "y"} {
+		t.Run("waits for the batch in BatchFunc, rest "+strconv.Quote(rest), func(t *testing.T) {
+			bb, release, got := newBlocked(rest)
+			defer bb.Stop()
+			defer release() // before Stop, so a failed check does not hang it
+
+			flushed := make(chan error, 1)
+			go func() { flushed <- bb.FlushContext(context.Background()) }()
+
+			select {
+			case err := <-flushed:
+				t.Fatalf("FlushContext returned %v while a batch was in BatchFunc", err)
+			case <-time.After(30 * time.Millisecond):
+			}
+
+			release()
+			select {
+			case err := <-flushed:
+				if err != nil {
+					t.Fatalf("FlushContext: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("FlushContext did not return")
+			}
+
+			want := []string{"xx"}
+			if rest != "" {
+				want = append(want, rest)
+			}
+			if g := got(); !slices.Equal(g, want) {
+				t.Fatalf("batches %q, want %q", g, want)
+			}
+		})
+	}
+
+	t.Run("returns when ctx is done and keeps the rows", func(t *testing.T) {
+		bb, release, got := newBlocked("y")
+		defer release()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		flushed := make(chan error, 1)
+		go func() { flushed <- bb.FlushContext(ctx) }()
+		select {
+		case err := <-flushed:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("FlushContext = %v, want %v", err, context.DeadlineExceeded)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("FlushContext did not return once ctx was done")
+		}
+
+		release()
+		bb.Stop()
+		if g := got(); !slices.Equal(g, []string{"xx", "y"}) {
+			t.Fatalf("batches %q, want the pending one and the kept row", g)
+		}
+	})
+
+	t.Run("sends nothing with a ctx already done", func(t *testing.T) {
+		calls := 0
+		bb := &BytesBatcher{
+			BatchFunc:    func([]byte, int) { calls++ },
+			MaxBatchSize: 2,
+			MaxDelay:     time.Hour,
+		}
+		bb.Push(func(b []byte, _ int) []byte { return append(b, 'y') })
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := bb.FlushContext(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("FlushContext = %v, want %v", err, context.Canceled)
+		}
+		// a send started anyway would have taken the row out of the batch
+		bb.lock.Lock()
+		items, pending := bb.items, bb.pending
+		bb.lock.Unlock()
+		if items != 1 || pending {
+			t.Fatalf("items %d, pending %v after FlushContext; want the row kept, nothing sent", items, pending)
+		}
+		bb.Stop()
+		if calls != 1 {
+			t.Fatalf("BatchFunc called %d times, want once, by Stop", calls)
+		}
+	})
+
+	t.Run("nothing to send", func(t *testing.T) {
+		calls := 0
+		bb := &BytesBatcher{
+			BatchFunc:    func([]byte, int) { calls++ },
+			MaxBatchSize: 2,
+			MaxDelay:     time.Hour,
+		}
+		if err := bb.FlushContext(context.Background()); err != nil {
+			t.Fatalf("FlushContext: %v", err)
+		}
+		if calls != 0 {
+			t.Fatalf("BatchFunc called %d times", calls)
+		}
+	})
+
+	t.Run("does not block pushes while waiting", func(t *testing.T) {
+		bb, release, _ := newBlocked("y")
+		defer bb.Stop()
+		defer release()
+
+		flushed := make(chan error, 1)
+		go func() { flushed <- bb.FlushContext(context.Background()) }()
+		waitFlushWaiting(t, bb)
+
+		pushed := make(chan struct{})
+		go func() {
+			bb.Push(func(b []byte, _ int) []byte { return append(b, 'z') })
+			close(pushed)
+		}()
+		select {
+		case <-pushed:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Push blocked behind FlushContext")
+		}
+
+		release()
+		select {
+		case err := <-flushed:
+			if err != nil {
+				t.Fatalf("FlushContext: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("FlushContext did not return")
+		}
+	})
+
+	t.Run("does not hold the lock while its own batch is in BatchFunc", func(t *testing.T) {
+		ch := make(chan struct{})
+		var once sync.Once
+		release := func() { once.Do(func() { close(ch) }) }
+		started := make(chan struct{})
+		bb := &BytesBatcher{
+			BatchFunc: func(b []byte, items int) {
+				if string(b) == "y" {
+					close(started)
+					<-ch
+				}
+			},
+			MaxBatchSize: 2,
+			MaxDelay:     time.Hour,
+		}
+		defer bb.Stop()
+		defer release()
+
+		bb.Push(func(b []byte, _ int) []byte { return append(b, 'y') })
+		flushed := make(chan error, 1)
+		go func() { flushed <- bb.FlushContext(context.Background()) }()
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("FlushContext never sent \"y\"")
+		}
+
+		pushed := make(chan struct{})
+		go func() {
+			bb.Push(func(b []byte, _ int) []byte { return append(b, 'z') })
+			close(pushed)
+		}()
+		select {
+		case <-pushed:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Push blocked while FlushContext's batch was in BatchFunc")
+		}
+
+		release()
+		select {
+		case err := <-flushed:
+			if err != nil {
+				t.Fatalf("FlushContext: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("FlushContext did not return")
+		}
+	})
+
+	// Pushes keep starting new batches as soon as one returns. FlushContext
+	// must return once the batch with its rows is done, not wait for a moment
+	// with nothing in flight.
+	t.Run("is not held up by later batches", func(t *testing.T) {
+		chX := make(chan struct{})
+		stop := make(chan struct{})
+		bb := &BytesBatcher{
+			BatchFunc: func(b []byte, items int) {
+				if string(b) == "xx" {
+					<-chX
+					return
+				}
+				<-stop // every later batch stays in BatchFunc
+			},
+			MaxBatchSize: 2,
+			MaxDelay:     time.Hour,
+		}
+		bb.Push(func(b []byte, _ int) []byte { return append(b, 'x') })
+		bb.Push(func(b []byte, _ int) []byte { return append(b, 'x') }) // "xx" sent
+
+		flushed := make(chan error, 1)
+		go func() { flushed <- bb.FlushContext(context.Background()) }()
+		waitFlushWaiting(t, bb)
+
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					bb.Push(func(b []byte, _ int) []byte { return append(b, 'p') })
+				}
+			}()
+		}
+		time.Sleep(10 * time.Millisecond)
+		close(chX)
+
+		select {
+		case err := <-flushed:
+			if err != nil {
+				t.Errorf("FlushContext: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Error("FlushContext waited for batches pushed after it")
+		}
+		close(stop)
+		wg.Wait()
+		bb.Stop()
 	})
 }

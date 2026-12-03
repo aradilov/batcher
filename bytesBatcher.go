@@ -1,6 +1,7 @@
 package batcher
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -71,6 +72,16 @@ type BytesBatcher struct {
 	// It is a flag of its own rather than len(pendingB) > 0, since an empty
 	// batch is still being processed.
 	pending bool
+
+	// started and done count the batches handed to BatchFunc and those it
+	// has returned for; one batch at most is in BatchFunc at a time, so they
+	// finish in order.
+	started, done uint64
+
+	// pendingDone, when set, is closed as the batch in BatchFunc while
+	// pending is set returns. FlushContext sets it only when it has to wait,
+	// so sends cost no allocation otherwise.
+	pendingDone chan struct{}
 
 	// overflowB holds a row moved to the next batch while the current one is
 	// sent; a buffer of its own, since the footer appended to the batch would
@@ -221,6 +232,63 @@ func (b *BytesBatcher) Flush() (ok bool) {
 	return false
 }
 
+// FlushContext sends every row pushed so far and returns once BatchFunc has
+// returned for each of them, or ctx is done. It waits for a batch still in
+// BatchFunc first, since the batch after it cannot start before, and it waits
+// only for the batch carrying its own rows, whatever is pushed meanwhile.
+//
+// BatchFunc runs in a goroutine of its own, not under the lock, so pushes go
+// on meanwhile; after Stop, though, the rows are sent in the calling
+// goroutine under the lock. ctx is not passed to BatchFunc: a batch already
+// handed to it runs until BatchFunc returns, after FlushContext has returned
+// if need be. A ctx done on entry sends nothing.
+//
+// Flush and Stop run BatchFunc while holding the lock: FlushContext called
+// meanwhile waits for them, whatever ctx says. Like Stop, FlushContext must
+// not be called from BatchFunc: it would wait for itself.
+func (b *BytesBatcher) FlushContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.lock.Lock()
+
+	// the rows pushed so far are in the batches started so far, plus the
+	// current one if it has any
+	target := b.started
+	if b.items > 0 {
+		target++
+	}
+
+	for b.done < target {
+		if !b.pending {
+			// every started batch is done, so the rows are in the current one
+			if b.stopped {
+				// Stop may be waiting for the in-flight sends: start no new one
+				b.execNolock(false)
+			} else {
+				b.execNolock(true)
+			}
+			continue
+		}
+
+		if b.pendingDone == nil {
+			b.pendingDone = make(chan struct{})
+		}
+		ch := b.pendingDone
+		// BatchFunc's goroutine needs the lock to finish
+		b.lock.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		b.lock.Lock()
+	}
+
+	b.lock.Unlock()
+	return nil
+}
+
 func (b *BytesBatcher) init() {
 	go func() {
 		maxDelay := b.MaxDelay
@@ -265,6 +333,7 @@ func (b *BytesBatcher) execNolock(parallel bool) bool {
 	}
 
 	b.writeFooter()
+	b.started++
 
 	data := b.b
 	b.b = b.pendingB[:0]
@@ -277,6 +346,7 @@ func (b *BytesBatcher) execNolock(parallel bool) bool {
 	if !parallel {
 		b.BatchFunc(data, items)
 		b.pendingB = b.pendingB[:0]
+		b.done++
 		return true
 	}
 
@@ -292,6 +362,11 @@ func (b *BytesBatcher) execNolock(parallel bool) bool {
 		b.lock.Lock()
 		b.pendingB = data[:0]
 		b.pending = false
+		b.done++
+		if b.pendingDone != nil {
+			close(b.pendingDone)
+			b.pendingDone = nil
+		}
 		b.lock.Unlock()
 	}()
 
