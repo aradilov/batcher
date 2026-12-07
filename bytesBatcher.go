@@ -204,32 +204,17 @@ func (b *BytesBatcher) footerSize() int {
 	return size
 }
 
-// Flush triggers immediate processing of all accumulated items in the current batch.
+// flushTimeout bounds how long Flush waits for its rows to be sent.
+const flushTimeout = 10 * time.Second
+
+// Flush is FlushContext with a deadline of flushTimeout. It reports whether
+// BatchFunc returned for every row pushed before it within that time. When it
+// returns false the rows are either still in the batch or already handed to
+// BatchFunc, which goes on: they are not lost.
 func (b *BytesBatcher) Flush() (ok bool) {
-	b.lock.Lock()
-	defer b.lock.Unlock()
-
-	if b.items <= 0 {
-		return true
-	}
-
-	for i := 0; i < 10; i++ {
-		if b.execNolock(false) {
-			return true
-		}
-
-		// the previous batch is still in BatchFunc, which needs the lock to
-		// finish
-		b.lock.Unlock()
-		time.Sleep(time.Second)
-		b.lock.Lock()
-
-		if b.items <= 0 {
-			return true
-		}
-	}
-
-	return false
+	ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)
+	defer cancel()
+	return b.FlushContext(ctx) == nil
 }
 
 // FlushContext sends every row pushed so far and returns once BatchFunc has
@@ -243,9 +228,9 @@ func (b *BytesBatcher) Flush() (ok bool) {
 // handed to it runs until BatchFunc returns, after FlushContext has returned
 // if need be. A ctx done on entry sends nothing.
 //
-// Flush and Stop run BatchFunc while holding the lock: FlushContext called
-// meanwhile waits for them, whatever ctx says. Like Stop, FlushContext must
-// not be called from BatchFunc: it would wait for itself.
+// Stop runs the last BatchFunc while holding the lock: FlushContext called
+// meanwhile waits for it, whatever ctx says. Like Stop, FlushContext must not
+// be called from BatchFunc: it would wait for itself until ctx is done.
 func (b *BytesBatcher) FlushContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err

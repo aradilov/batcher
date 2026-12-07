@@ -565,6 +565,51 @@ func TestBytesBatcherFlushDoesNotBlockPushes(t *testing.T) {
 	}
 }
 
+// TestBytesBatcherFlushWaitsForPendingBatch: with nothing new buffered, Flush
+// still waits for the batch in BatchFunc instead of reporting success at once.
+func TestBytesBatcherFlushWaitsForPendingBatch(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	var returned atomic.Bool
+	bb := &BytesBatcher{
+		BatchFunc: func(b []byte, items int) {
+			if string(b) == "xx" {
+				<-release
+				returned.Store(true)
+			}
+		},
+		MaxBatchSize: 2,
+		MaxDelay:     time.Hour,
+	}
+	defer bb.Stop()
+	defer releaseOnce.Do(func() { close(release) })
+
+	bb.Push(func(b []byte, _ int) []byte { return append(b, 'x') })
+	bb.Push(func(b []byte, _ int) []byte { return append(b, 'x') }) // sent, blocks
+
+	flushed := make(chan bool, 1)
+	go func() { flushed <- bb.Flush() }()
+
+	select {
+	case <-flushed:
+		t.Fatal("Flush returned while a batch was in BatchFunc")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case ok := <-flushed:
+		if !ok {
+			t.Fatal("flush failed")
+		}
+		if !returned.Load() {
+			t.Fatal("Flush returned before BatchFunc did")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Flush did not return")
+	}
+}
+
 // TestBytesBatcherParallelSendDoesNotShareBuffer checks that a batch handed to
 // BatchFunc in its own goroutine is not written to by later Push calls while
 // BatchFunc is still reading it.
@@ -680,7 +725,8 @@ func waitFlushWaiting(t *testing.T, bb *BytesBatcher) {
 }
 
 // TestBytesBatcherFlushContext covers waiting for the batch in BatchFunc,
-// which the old Flush did not do when nothing new was pending.
+// which Flush did not do when nothing new was pending before it was built on
+// FlushContext.
 func TestBytesBatcherFlushContext(t *testing.T) {
 	// newBlocked returns a batcher whose batch "xx" is in BatchFunc until
 	// release is closed, with rest pushed after it.
